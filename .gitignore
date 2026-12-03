@@ -1,0 +1,44 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+dist/
+build/
+*.egg-info/
+
+# Secrets & local env (NEVER commit)
+.env
+.env.*
+!.env.example
+
+# Heavy model weights & local W&B binary caches (metrics JSONs ARE tracked)
+checkpoints/
+wandb/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.tar.gz
+node_modules/
+playwright-report/
+test-results/
+
+# LaTeX build intermediates (keep main.tex, references.bib, and main.pdf)
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
+paper/*.toc
+
+# OS
+.DS_Store
