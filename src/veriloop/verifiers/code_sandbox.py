@@ -114,9 +114,13 @@ class SandboxCodeVerifier:
 
         stderr = (proc.stderr or "").strip()
         stdout = (proc.stdout or "").strip()
-        if "sandbox_apply" in stderr or "Operation not permitted" in stderr and "SUMMARY:" not in stdout:
-            if cmd and os.path.basename(cmd[0]) == "sandbox-exec":
-                return 0, 1, "SEATBELT_NESTED_DENIED"
+        if (
+            ("sandbox_apply" in stderr or "Operation not permitted" in stderr)
+            and "SUMMARY:" not in stdout
+            and cmd
+            and os.path.basename(cmd[0]) == "sandbox-exec"
+        ):
+            return 0, 1, "SEATBELT_NESTED_DENIED"
 
         for line in reversed(stdout.splitlines()):
             if line.startswith("SUMMARY:"):

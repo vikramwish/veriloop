@@ -1,0 +1,59 @@
+# ByteDance verl HybridEngine Recipe: Qwen/Qwen3-4B & Qwen/Qwen2.5-7B-Instruct (2-4x H100 80GB)
+# Launch command:
+#   python3 -m verl.trainer.main_ppo --config-path=configs --config-name=verl_qwen3_4b_grpo
+
+data:
+  train_files: data/exported/ruleflow_train.parquet
+  val_files: data/exported/ruleflow_test.parquet
+  train_batch_size: 64
+  max_prompt_length: 768
+  max_response_length: 512
+
+algorithm:
+  adv_estimator: grpo
+  kl_ctrl:
+    type: fixed
+    kl_coef: 0.04
+
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen3-4B
+    use_remove_padding: true
+    enable_gradient_checkpointing: true
+  actor:
+    strategy: fsdp2
+    ppo_mini_batch_size: 32
+    ppo_micro_batch_size_per_gpu: 4
+    use_kl_loss: true
+    kl_loss_coef: 0.04
+    kl_loss_type: low_var_kl  # Schulman k3 unbiased estimator
+    clip_ratio_low: 0.20
+    clip_ratio_high: 0.28
+    optim:
+      lr: 1.5e-5
+      weight_decay: 0.01
+  rollout:
+    name: vllm
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.50
+    n: 8
+    temperature: 0.85
+    top_p: 0.95
+  ref:
+    log_prob_micro_batch_size_per_gpu: 8
+    fsdp_config:
+      param_offload: false
+
+custom_reward_function:
+  path: src/veriloop/cloud/verl_reward_fn.py
+  name: compute_score
+
+trainer:
+  project_name: veriloop-rlvr
+  experiment_name: qwen3-4b-r3-hardened-grpo
+  logger: [console, wandb]
+  n_gpus_per_node: 2
+  nnodes: 1
+  save_freq: 40
+  test_freq: 20
+  total_epochs: 3

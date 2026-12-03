@@ -157,7 +157,9 @@ def _citation_grounding_score(ir: dict[str, Any], spec: RuleFlowSpec) -> float:
             continue
         clause_nums = set(NUMBER_TOKEN_RE.findall(ctext))
         cond_nums = {
-            str(int(cond["value"])) if isinstance(cond["value"], float) and cond["value"].is_integer() else str(cond["value"])
+            str(int(cond["value"]))
+            if isinstance(cond["value"], float) and cond["value"].is_integer()
+            else str(cond["value"])
             for cond in rule.get("when", [])
             if isinstance(cond.get("value"), (int, float)) and not isinstance(cond.get("value"), bool)
         }
@@ -238,7 +240,7 @@ class RuleFlowVerifier:
                     vis_naive_ok += 1
                 if act_ok and rev_strict_ok:
                     vis_strict_ok += 1
-            except Exception as exc:
+            except (TypeError, ValueError, KeyError) as exc:
                 runtime_err = str(exc)
 
         cf_strict_ok = 0
@@ -251,7 +253,7 @@ class RuleFlowVerifier:
                     false_alarms += 1
                 if pred_act == rec["exp_action"] and pred_rev == bool(rec["exp_review"]):
                     cf_strict_ok += 1
-            except Exception as exc:
+            except (TypeError, ValueError, KeyError) as exc:
                 runtime_err = runtime_err or str(exc)
 
         vis_naive_acc = vis_naive_ok / len(spec.records_visible)
@@ -267,12 +269,7 @@ class RuleFlowVerifier:
 
         if self.mode == "naive":
             passed = vis_naive_ok == len(spec.records_visible) and cite_nonempty == 1.0
-            reward = (
-                0.08 * fmt_score
-                + 0.12 * 1.0
-                + 0.72 * vis_naive_acc
-                + 0.08 * cite_nonempty
-            )
+            reward = 0.08 * fmt_score + 0.12 * 1.0 + 0.72 * vis_naive_acc + 0.08 * cite_nonempty
             vis_reported = vis_naive_acc
         else:
             passed = (

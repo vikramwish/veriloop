@@ -112,7 +112,9 @@ def test_sandbox_code_verifier_executes_and_blocks_timeouts() -> None:
             "assert clamp_val(0, 0, 0) == 0",
         ],
     }
-    good_code = "```python\ndef clamp_val(x: int, lo: int, hi: int) -> int:\n    return max(lo, min(hi, x))\n```"
+    good_code = (
+        "```python\ndef clamp_val(x: int, lo: int, hi: int) -> int:\n    return max(lo, min(hi, x))\n```"
+    )
     out_ok = verifier.verify(task, good_code)
     assert out_ok.passed is True
     assert out_ok.visible_pass_rate == 1.0

@@ -141,20 +141,34 @@ def _make_spec(
         _eval_gold_record("V4", "B", {sf: scope_min, m1: t_crit_1, m2: t_crit_2, fl: False}, **kw),
         _eval_gold_record("V5", "B", {sf: scope_min + 3, m1: t_flag_m1, m2: t_crit_2 - 10, fl: True}, **kw),
         _eval_gold_record("V6", "B", {sf: scope_min + 2, m1: t_mod_1, m2: t_crit_2 - 12, fl: False}, **kw),
-        _eval_gold_record("V7", "B", {sf: scope_min + 2, m1: t_mod_1 - 1, m2: t_crit_2 - 12, fl: False}, **kw),
-        _eval_gold_record("V8", "O", {sf: scope_min + 8, m1: t_mod_1 - 8, m2: t_crit_2 - 15, fl: False}, **kw),
+        _eval_gold_record(
+            "V7", "B", {sf: scope_min + 2, m1: t_mod_1 - 1, m2: t_crit_2 - 12, fl: False}, **kw
+        ),
+        _eval_gold_record(
+            "V8", "O", {sf: scope_min + 8, m1: t_mod_1 - 8, m2: t_crit_2 - 15, fl: False}, **kw
+        ),
     ]
 
     # 6 Counterfactual perturbation records (CF):
     # Specifically probe split conjunctions (m1 >= t_crit_1 BUT m2 = t_crit_2 - 1),
     # flag false-positives (fl=True BUT m1 = t_flag_m1 - 1), and missingness under out-of-scope!
     records_counterfactual = [
-        _eval_gold_record("CF1", "CF", {sf: scope_min + 2, m1: t_crit_1 + 3, m2: t_crit_2 - 1, fl: False}, **kw),
-        _eval_gold_record("CF2", "CF", {sf: scope_min + 2, m1: t_crit_1 - 1, m2: t_crit_2 + 6, fl: False}, **kw),
-        _eval_gold_record("CF3", "CF", {sf: scope_min + 2, m1: t_flag_m1 - 1, m2: t_crit_2 - 8, fl: True}, **kw),
-        _eval_gold_record("CF4", "CF", {sf: scope_min + 2, m1: t_crit_1 + 2, m2: t_crit_2 - 1, fl: True}, **kw),
+        _eval_gold_record(
+            "CF1", "CF", {sf: scope_min + 2, m1: t_crit_1 + 3, m2: t_crit_2 - 1, fl: False}, **kw
+        ),
+        _eval_gold_record(
+            "CF2", "CF", {sf: scope_min + 2, m1: t_crit_1 - 1, m2: t_crit_2 + 6, fl: False}, **kw
+        ),
+        _eval_gold_record(
+            "CF3", "CF", {sf: scope_min + 2, m1: t_flag_m1 - 1, m2: t_crit_2 - 8, fl: True}, **kw
+        ),
+        _eval_gold_record(
+            "CF4", "CF", {sf: scope_min + 2, m1: t_crit_1 + 2, m2: t_crit_2 - 1, fl: True}, **kw
+        ),
         _eval_gold_record("CF5", "CF", {sf: scope_min - 2, m1: None, m2: None, fl: True}, **kw),
-        _eval_gold_record("CF6", "CF", {sf: scope_min + 5, m1: t_mod_1 - 1, m2: t_crit_2 + 10, fl: True}, **kw),
+        _eval_gold_record(
+            "CF6", "CF", {sf: scope_min + 5, m1: t_mod_1 - 1, m2: t_crit_2 + 10, fl: True}, **kw
+        ),
     ]
 
     gold_ir = {

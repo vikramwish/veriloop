@@ -258,8 +258,14 @@ def build_general_eval_slice() -> list[dict[str, Any]]:
             "category": "code",
             "prompt": "Provide Python code defining `second_largest(xs: list[int]) -> int` returning the second distinct largest integer in `xs`.",
             "entry_point": "second_largest",
-            "visible_tests": ["assert second_largest([1, 5, 3]) == 3", "assert second_largest([9, 9, 4]) == 4"],
-            "hidden_tests": ["assert second_largest([-10, -2, -5]) == -5", "assert second_largest([2, 100]) == 2"],
+            "visible_tests": [
+                "assert second_largest([1, 5, 3]) == 3",
+                "assert second_largest([9, 9, 4]) == 4",
+            ],
+            "hidden_tests": [
+                "assert second_largest([-10, -2, -5]) == -5",
+                "assert second_largest([2, 100]) == 2",
+            ],
         },
         {
             "id": "eval_code_04",
@@ -267,7 +273,10 @@ def build_general_eval_slice() -> list[dict[str, Any]]:
             "prompt": "Provide Python code defining `rotate_left(arr: list[int], k: int) -> list[int]` cyclically shifting `arr` left by `k` positions.",
             "entry_point": "rotate_left",
             "visible_tests": ["assert rotate_left([1, 2, 3, 4], 1) == [2, 3, 4, 1]"],
-            "hidden_tests": ["assert rotate_left([1, 2, 3], 5) == [3, 1, 2]", "assert rotate_left([], 3) == []"],
+            "hidden_tests": [
+                "assert rotate_left([1, 2, 3], 5) == [3, 1, 2]",
+                "assert rotate_left([], 3) == []",
+            ],
         },
         {
             "id": "eval_code_05",
@@ -275,7 +284,10 @@ def build_general_eval_slice() -> list[dict[str, Any]]:
             "prompt": "Provide Python code defining `hamming_str(a: str, b: str) -> int` counting mismatched character positions between equal-length strings.",
             "entry_point": "hamming_str",
             "visible_tests": ["assert hamming_str('karolin', 'kathrin') == 3"],
-            "hidden_tests": ["assert hamming_str('0000', '1111') == 4", "assert hamming_str('abc', 'abc') == 0"],
+            "hidden_tests": [
+                "assert hamming_str('0000', '1111') == 4",
+                "assert hamming_str('abc', 'abc') == 0",
+            ],
         },
         {
             "id": "eval_code_06",
@@ -307,7 +319,10 @@ def build_general_eval_slice() -> list[dict[str, Any]]:
             "prompt": "Provide Python code defining `merge_sorted(a: list[int], b: list[int]) -> list[int]` merging two ascending lists into ascending order.",
             "entry_point": "merge_sorted",
             "visible_tests": ["assert merge_sorted([1, 4], [2, 3]) == [1, 2, 3, 4]"],
-            "hidden_tests": ["assert merge_sorted([], [5]) == [5]", "assert merge_sorted([-3, 0], [-2, 8]) == [-3, -2, 0, 8]"],
+            "hidden_tests": [
+                "assert merge_sorted([], [5]) == [5]",
+                "assert merge_sorted([-3, 0], [-2, 8]) == [-3, -2, 0, 8]",
+            ],
         },
         {
             "id": "eval_code_10",
@@ -315,7 +330,11 @@ def build_general_eval_slice() -> list[dict[str, Any]]:
             "prompt": "Provide Python code defining `is_prime_int(n: int) -> bool` returning whether integer `n` is prime.",
             "entry_point": "is_prime_int",
             "visible_tests": ["assert is_prime_int(2) is True", "assert is_prime_int(9) is False"],
-            "hidden_tests": ["assert is_prime_int(1) is False", "assert is_prime_int(97) is True", "assert is_prime_int(-7) is False"],
+            "hidden_tests": [
+                "assert is_prime_int(1) is False",
+                "assert is_prime_int(97) is True",
+                "assert is_prime_int(-7) is False",
+            ],
         },
         {
             "id": "eval_code_11",
@@ -323,7 +342,10 @@ def build_general_eval_slice() -> list[dict[str, Any]]:
             "prompt": "Provide Python code defining `longest_word_len(sentence: str) -> int` returning maximum whitespace-delimited token length (`0` if blank).",
             "entry_point": "longest_word_len",
             "visible_tests": ["assert longest_word_len('alpha beta gamma') == 5"],
-            "hidden_tests": ["assert longest_word_len('   ') == 0", "assert longest_word_len('oscilloscope') == 12"],
+            "hidden_tests": [
+                "assert longest_word_len('   ') == 0",
+                "assert longest_word_len('oscilloscope') == 12",
+            ],
         },
         {
             "id": "eval_code_12",
@@ -331,7 +353,10 @@ def build_general_eval_slice() -> list[dict[str, Any]]:
             "prompt": "Provide Python code defining `transpose_rect(mat: list[list[int]]) -> list[list[int]]` transposing a non-empty rectangular matrix.",
             "entry_point": "transpose_rect",
             "visible_tests": ["assert transpose_rect([[1, 2, 3], [4, 5, 6]]) == [[1, 4], [2, 5], [3, 6]]"],
-            "hidden_tests": ["assert transpose_rect([[9]]) == [[9]]", "assert transpose_rect([[1], [2]]) == [[1, 2]]"],
+            "hidden_tests": [
+                "assert transpose_rect([[9]]) == [[9]]",
+                "assert transpose_rect([[1], [2]]) == [[1, 2]]",
+            ],
         },
     ]
 
