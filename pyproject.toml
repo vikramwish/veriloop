@@ -43,5 +43,8 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["veriloop"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
