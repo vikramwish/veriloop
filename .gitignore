@@ -20,6 +20,7 @@ build/
 # Heavy model weights & local W&B binary caches (metrics JSONs ARE tracked)
 checkpoints/
 wandb/
+results/_*.json
 *.safetensors
 *.bin
 *.pt

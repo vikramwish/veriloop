@@ -196,6 +196,7 @@ def run_grpo_round(
 
         # 1. Group Rollout Generation (G completions per prompt)
         model.eval()
+        model.config.use_cache = True
         orig_side = tokenizer.padding_side
         tokenizer.padding_side = "left"
 
@@ -247,13 +248,14 @@ def run_grpo_round(
         advantages = advantages_grouped.reshape(-1)
 
         # 3. Zero-copy frozen reference log-probs + old policy log-probs
+        model.config.use_cache = False
         with torch.no_grad():
             old_lp, _ = _chunked_token_logprobs_and_entropy(
-                model, full_ids, full_attn, prompt_len, need_entropy=False, micro_chunk=2
+                model, full_ids, full_attn, prompt_len, need_entropy=False, micro_chunk=1
             )
             with model.disable_adapter():
                 ref_lp, _ = _chunked_token_logprobs_and_entropy(
-                    model, full_ids, full_attn, prompt_len, need_entropy=False, micro_chunk=2
+                    model, full_ids, full_attn, prompt_len, need_entropy=False, micro_chunk=1
                 )
 
         # 4. Learner Policy Update (accumulated micro-chunks so gradients match full batch with tiny VRAM!)
@@ -270,7 +272,7 @@ def run_grpo_round(
             kl_weighted_sum = 0.0
             ent_weighted_sum = 0.0
             loss_scalar = 0.0
-            micro = 2
+            micro = 1
 
             for m_start in range(0, full_ids.shape[0], micro):
                 m_end = min(full_ids.shape[0], m_start + micro)
@@ -298,6 +300,7 @@ def run_grpo_round(
                 loss_scalar += float(sub_loss.item())
                 kl_weighted_sum += float((sub_kl.detach() * sub_mask).sum().item())
                 ent_weighted_sum += float((sub_ent.detach() * sub_mask).sum().item())
+                del sub_lp, sub_ent, sub_loss, sub_kl, pol_obj, ratio, clipped
 
             # Optional 20% general-replay SFT anchor during online RL (mitigates catastrophic forgetting)
             replay_loss_val = 0.0
@@ -312,13 +315,20 @@ def run_grpo_round(
                 ]
                 r_ids, r_attn, r_lbls, r_toks = _tokenize_sft_batch(tokenizer, rep_row, device=device)
                 if r_toks > 0:
-                    r_out = model(input_ids=r_ids, attention_mask=r_attn, labels=r_lbls)
-                    r_loss = replay_anchor_ratio * r_out.loss
+                    r_out = model(input_ids=r_ids, attention_mask=r_attn)
+                    s_logits = r_out.logits[:, :-1, :]
+                    s_labels = r_lbls[:, 1:]
+                    act = s_labels != -100
+                    r_ce = F.cross_entropy(s_logits[act].float(), s_labels[act], reduction="mean")
+                    r_loss = replay_anchor_ratio * r_ce
                     r_loss.backward()
-                    replay_loss_val = float(r_out.loss.item())
+                    replay_loss_val = float(r_ce.item())
+                    del r_out, s_logits, s_labels, act, r_ce, r_loss, r_ids, r_attn, r_lbls
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm).item())
             optimizer.step()
+        if device.type == "mps":
+            torch.mps.empty_cache()
 
         learner_tok_s = meter.record_learner(int(full_ids.numel()), l_timer.elapsed)
         valid_f = float(total_valid.item())

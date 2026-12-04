@@ -35,9 +35,15 @@ def main() -> int:
     if ti_metrics_path.exists():
         ti_m = json.loads(ti_metrics_path.read_text(encoding="utf-8"))
         cells = ti_m.get("cells", [])
-        for role in ("M1_frontier", "M2_open_base"):
+        for role in ("M1_frontier", "M2_airgapped_static"):
             for geom in ("G1", "G2", "G3"):
-                sub = [c for c in cells if c.get("model_role") == role and c.get("geometry") == geom]
+                sub = [
+                    c
+                    for c in cells
+                    if c.get("model_role") == role
+                    and c.get("geometry") == geom
+                    and not str(c.get("instance_id", "")).endswith("_named")
+                ]
                 if sub:
                     heldout_baseline[f"{role}_{geom}"] = {
                         "n_specs": len(sub),

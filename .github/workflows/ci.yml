@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Lint, Secret Scan & Unit Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret hygiene scan
+        run: |
+          if git grep -n -I -E '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|pt_live_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})' -- . ':!.env.example' ':!.github/workflows/ci.yml'; then
+            echo "Potential secret detected in repository!"
+            exit 1
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync Python 3.12 dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint & formatting check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Run pytest unit & contract suite
+        run: uv run pytest -v
+
+      - name: Verify technical post-mortem word budget (1200-1500 words)
+        run: |
+          words=$(wc -w < docs/POST_MORTEM_RLVR.md | tr -d ' ')
+          echo "POST_MORTEM_RLVR.md word count: $words"
+          test "$words" -ge 1200 && test "$words" -le 1500
+
+  workbench-e2e:
+    name: Workbench Playwright Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Playwright Chromium
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E checks against docs/ workbench
+        run: npx playwright test

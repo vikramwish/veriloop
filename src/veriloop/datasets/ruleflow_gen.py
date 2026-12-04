@@ -6,22 +6,9 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-SYSTEM_RULEFLOW_PROMPT = """You compile safety & clinical triage specifications into executable RuleIR JSON.
-Reason briefly inside <think>...</think>, then output ONLY valid JSON inside <answer>...</answer> matching:
-{
-  "rules": [
-    {
-      "id": "R1",
-      "when": [{"field": "<name>", "op": "<|<=|>=|>|==|is_null", "value": <number|bool|null>}],
-      "action": "<action_code>",
-      "review": <true|false>,
-      "cite": "<clause_id>"
-    }
-  ],
-  "default": {"action": "<default_action>", "review": false, "cite": "<default_clause_id>"}
-}
-Rules evaluate top-to-bottom (first match wins). All conditions in `when` are conjunctive (AND).
-Only set `"review": true` when a clause explicitly requires human/specialist sign-off."""
+SYSTEM_RULEFLOW_PROMPT = """Compile the specification into compact RuleIR JSON inside <answer>...</answer> after brief <think>...</think>:
+{"rules":[["<cite>","<cond1> & <cond2>","<action>",<review_bool>],...],"default":["<cite>","<action>",<review_bool>]}
+Operators: <, <=, >=, >, ==, is_null. Rules evaluate top-to-bottom. Set review=true ONLY when a clause requires review."""
 
 
 @dataclass(frozen=True)
@@ -84,17 +71,20 @@ def _make_spec(
     variant_idx: int,
     cfg: dict[str, Any],
 ) -> RuleFlowSpec:
-    sf = cfg["scope_field"]
-    m1 = cfg["m1_field"]
-    m2 = cfg["m2_field"]
-    fl = cfg["flag_field"]
+    # Vary field & action suffixes per training spec so a 0.5B model cannot memorize 4 fixed
+    # vocabularies and MUST learn to copy identifiers dynamically from the prompt!
+    tag = f"_{variant_idx + 1}" if (split in {"train", "val"} and variant_idx > 0) else ""
+    sf = f"{cfg['scope_field']}{tag}"
+    m1 = f"{cfg['m1_field']}{tag}"
+    m2 = f"{cfg['m2_field']}{tag}"
+    fl = f"{cfg['flag_field']}{tag}"
 
     scope_min = cfg["scope_base"] + variant_idx
     t_mod_1 = cfg["m1_mod_base"] + variant_idx * cfg["m1_step"]
     t_flag_m1 = t_mod_1 + cfg["flag_delta"]
     t_crit_1 = t_mod_1 + cfg["crit1_delta"]
     t_crit_2 = cfg["m2_crit_base"] + variant_idx * cfg["m2_step"]
-    acts = cfg["actions"]
+    acts = {k: f"{v}{tag}" for k, v in cfg["actions"].items()}
 
     clauses = cfg["render_clauses"](
         idx=variant_idx + 1,
@@ -450,18 +440,34 @@ def build_ruleflow_splits() -> dict[str, list[RuleFlowSpec]]:
     return {"train": train_specs, "val": val_specs, "test": test_specs}
 
 
+def compact_ir_from_dict(ir: dict[str, Any]) -> dict[str, Any]:
+    """Convert canonical dict RuleIR into compact symbolic-predicate tuple form (~115 tokens)."""
+    rows: list[list[Any]] = []
+    for r in ir["rules"]:
+        parts: list[str] = []
+        for c in r["when"]:
+            if c["op"] == "is_null":
+                parts.append(f"{c['field']} is_null")
+            elif isinstance(c["value"], bool):
+                parts.append(f"{c['field']}{c['op']}{str(c['value']).lower()}")
+            else:
+                parts.append(f"{c['field']}{c['op']}{c['value']}")
+        rows.append([r["cite"], " & ".join(parts), r["action"], bool(r["review"])])
+    d = ir["default"]
+    return {"rules": rows, "default": [d["cite"], d["action"], bool(d["review"])]}
+
+
 def render_gold_completion(spec: RuleFlowSpec) -> str:
-    """Render a concise reasoning trace + exact RuleIR JSON completion for SFT/oracle tests."""
+    """Render a concise reasoning trace + compact RuleIR JSON completion (~140 tokens)."""
     r1_val = spec.gold_ir["rules"][0]["when"][0]["value"]
     r3_conds = spec.gold_ir["rules"][3]["when"]
     r4_conds = spec.gold_ir["rules"][4]["when"]
     r5_val = spec.gold_ir["rules"][5]["when"][0]["value"]
     sf, m1, m2, fl = spec.feature_names
     think = (
-        f"<think>Order guards strictly: [C1] `{sf} < {r1_val}` excludes first without review; "
-        f"[C2] null `{m1}` or `{m2}` defers with review; "
-        f"[C3] conjunctive `{m1} >= {r3_conds[0]['value']}` AND `{m2} >= {r3_conds[1]['value']}` escalates with review; "
-        f"[C4] `{fl} == true` AND `{m1} >= {r4_conds[1]['value']}` escalates with review; "
-        f"[C5] `{m1} >= {r5_val}` handles moderate threshold without review; [C6] default normal.</think>"
+        f"<think>C1:{sf}<{r1_val}(F); C2:null {m1}/{m2}(T); "
+        f"C3:{m1}>={r3_conds[0]['value']}&{m2}>={r3_conds[1]['value']}(T); "
+        f"C4:{fl}&{m1}>={r4_conds[1]['value']}(T); C5:{m1}>={r5_val}(F); C6:default(F).</think>"
     )
-    return f"{think}\n<answer>\n{json.dumps(spec.gold_ir, indent=2)}\n</answer>"
+    compact = compact_ir_from_dict(spec.gold_ir)
+    return f"{think}\n<answer>{json.dumps(compact, separators=(',', ':'))}</answer>"

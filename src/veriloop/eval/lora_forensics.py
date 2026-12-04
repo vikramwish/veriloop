@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import tarfile
 import tempfile
 from collections import defaultdict
@@ -148,9 +149,13 @@ def analyze_lora_tarball(tar_gz_path: Path | str) -> dict[str, Any]:
     tar_path = Path(tar_gz_path)
     with tempfile.TemporaryDirectory(prefix="veriloop_m3_audit_") as tmpdir:
         tmp = Path(tmpdir)
-        with tarfile.open(tar_path, "r:gz") as tf:
-            # Safe filter extraction for Python 3.12+
-            tf.extractall(path=tmp, filter="data")
+        # Note: Adaption AutoScientist downloads emit Zstandard (`0x28 0xB5 0x2F 0xFD`) tar streams
+        # even when saved with a `.tar.gz` suffix. Try Python tarfile first, then system `tar -xf` (libarchive/zstd).
+        try:
+            with tarfile.open(tar_path, "r:*") as tf:
+                tf.extractall(path=tmp, filter="data")
+        except tarfile.ReadError:
+            subprocess.run(["tar", "-xf", str(tar_path), "-C", str(tmp)], check=True)
 
         cfg_files = list(tmp.rglob("adapter_config.json"))
         st_files = list(tmp.rglob("adapter_model.safetensors"))

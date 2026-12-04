@@ -68,6 +68,8 @@ def load_base_and_lora_model(
         )
         peft_model = get_peft_model(base_model, lora_cfg)
 
+    peft_model.enable_input_require_grads()
+    peft_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     peft_model.to(device)
     return peft_model, tokenizer, device
 

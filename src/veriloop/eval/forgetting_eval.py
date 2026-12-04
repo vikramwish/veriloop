@@ -44,9 +44,11 @@ def evaluate_heldout_ruleflow(
     temperature: float = 0.7,
     with_context_artifact: bool = False,
     capture_sample_traces: bool = False,
+    specs_per_batch: int = 4,
 ) -> dict[str, Any]:
-    """Evaluate pass@1 / pass@4 / pass@8 on both naive and counterfactual-hardened verifiers."""
+    """Evaluate pass@1 / pass@2 / pass@4 / pass@8 on both naive and counterfactual-hardened verifiers."""
     model.eval()
+    model.config.use_cache = True
     device = next(model.parameters()).device
     naive_v = RuleFlowVerifier(mode="naive")
     hard_v = RuleFlowVerifier(mode="hardened")
@@ -64,9 +66,13 @@ def evaluate_heldout_ruleflow(
     prompt_token_counts: list[int] = []
     sample_traces: list[dict[str, Any]] = []
 
-    for sp in test_specs:
-        p_str = format_chat_prompt(tokenizer, sys_prompt, sp.prompt_text)
-        prompts = [p_str] * n_samples
+    for b_start in range(0, len(test_specs), specs_per_batch):
+        chunk_specs = test_specs[b_start : b_start + specs_per_batch]
+        prompts: list[str] = []
+        for sp in chunk_specs:
+            p_str = format_chat_prompt(tokenizer, sys_prompt, sp.prompt_text)
+            prompts.extend([p_str] * n_samples)
+
         enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=1024).to(
             device
         )
@@ -85,28 +91,16 @@ def evaluate_heldout_ruleflow(
         gen_ids = out_ids[:, p_len:]
         texts = tokenizer.batch_decode(gen_ids, skip_special_tokens=True)
 
-        spec_rows: list[dict[str, Any]] = []
-        for idx, txt in enumerate(texts):
-            o_n = naive_v.verify(sp, txt)
-            o_h = hard_v.verify(sp, txt)
-            resp_toks = int((gen_ids[idx] != tokenizer.pad_token_id).sum().item())
-            spec_rows.append(
-                {
-                    "naive_passed": o_n.passed,
-                    "hardened_passed": o_h.passed,
-                    "naive_reward": o_n.total_reward,
-                    "hardened_reward": o_h.total_reward,
-                    "counterfactual_acc": o_h.counterfactual_acc,
-                    "review_false_alarm": o_h.review_false_alarm,
-                    "loophole_triggered": o_h.loophole_triggered,
-                    "response_tokens": resp_toks,
-                }
-            )
-            if capture_sample_traces and idx == 0:
-                sample_traces.append(
+        for s_idx, sp in enumerate(chunk_specs):
+            spec_rows: list[dict[str, Any]] = []
+            offset = s_idx * n_samples
+            for k_idx in range(n_samples):
+                txt = texts[offset + k_idx]
+                o_n = naive_v.verify(sp, txt)
+                o_h = hard_v.verify(sp, txt)
+                resp_toks = int((gen_ids[offset + k_idx] != tokenizer.pad_token_id).sum().item())
+                spec_rows.append(
                     {
-                        "spec_id": sp.spec_id,
-                        "completion": txt,
                         "naive_passed": o_n.passed,
                         "hardened_passed": o_h.passed,
                         "naive_reward": o_n.total_reward,
@@ -114,12 +108,27 @@ def evaluate_heldout_ruleflow(
                         "counterfactual_acc": o_h.counterfactual_acc,
                         "review_false_alarm": o_h.review_false_alarm,
                         "loophole_triggered": o_h.loophole_triggered,
+                        "response_tokens": resp_toks,
                     }
                 )
-        per_spec_outcomes.append(spec_rows)
+                if capture_sample_traces and k_idx == 0:
+                    sample_traces.append(
+                        {
+                            "spec_id": sp.spec_id,
+                            "completion": txt,
+                            "naive_passed": o_n.passed,
+                            "hardened_passed": o_h.passed,
+                            "naive_reward": o_n.total_reward,
+                            "hardened_reward": o_h.total_reward,
+                            "counterfactual_acc": o_h.counterfactual_acc,
+                            "review_false_alarm": o_h.review_false_alarm,
+                            "loophole_triggered": o_h.loophole_triggered,
+                        }
+                    )
+            per_spec_outcomes.append(spec_rows)
 
     tokenizer.padding_side = orig_side
-    ks = tuple(k for k in (1, 4, 8) if k <= n_samples)
+    ks = tuple(k for k in (1, 2, 4, 8) if k <= n_samples)
     agg = aggregate_pass_at_k(per_spec_outcomes, ks=ks)
     agg["mean_prompt_tokens"] = round(float(np.mean(prompt_token_counts)), 1)
     if capture_sample_traces:
@@ -155,6 +164,7 @@ def evaluate_general_forgetting_slice(
 ) -> dict[str, Any]:
     """Evaluate greedy accuracy on the 36-item held-out Math + Sandboxed Code + STEM MMLU slice."""
     model.eval()
+    model.config.use_cache = True
     device = next(model.parameters()).device
     eval_items = build_general_eval_slice()
     code_verifier = SandboxCodeVerifier(timeout_s=1.5)

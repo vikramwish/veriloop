@@ -31,8 +31,63 @@ class VerifierOutcome:
     failure_reason: str = ""
 
 
+COND_EXPR_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*(<=|>=|==|!=|<|>|is_null|not_null)\s*(.*?)\s*$")
+
+
+def _parse_compact_cond(expr: str) -> dict[str, Any] | None:
+    m = COND_EXPR_RE.match(expr)
+    if not m:
+        return None
+    field, op, raw_val = m.group(1), m.group(2), m.group(3).strip()
+    if op in {"is_null", "not_null"}:
+        return {"field": field, "op": op, "value": None}
+    low = raw_val.lower()
+    if low == "true":
+        val: Any = True
+    elif low == "false":
+        val = False
+    else:
+        try:
+            val = int(raw_val) if raw_val.lstrip("-").isdigit() else float(raw_val)
+        except ValueError:
+            return None
+    return {"field": field, "op": op, "value": val}
+
+
+def normalize_rule_ir(obj: dict[str, Any]) -> dict[str, Any]:
+    """Normalize compact tuple RuleIR (`["C1","x<18","act",false]`) into canonical dict form."""
+    raw_rules = obj.get("rules")
+    raw_def = obj.get("default")
+    if isinstance(raw_rules, list) and raw_rules and isinstance(raw_rules[0], list):
+        norm_rules: list[dict[str, Any]] = []
+        for idx, row in enumerate(raw_rules):
+            if not isinstance(row, list) or len(row) != 4:
+                return obj
+            cite, expr_str, action, review = row
+            when: list[dict[str, Any]] = []
+            for part in str(expr_str).split("&"):
+                parsed = _parse_compact_cond(part)
+                if parsed is None:
+                    return obj
+                when.append(parsed)
+            norm_rules.append(
+                {
+                    "id": f"R{idx + 1}",
+                    "when": when,
+                    "action": action,
+                    "review": review,
+                    "cite": str(cite),
+                }
+            )
+        norm_def: Any = raw_def
+        if isinstance(raw_def, list) and len(raw_def) == 3:
+            norm_def = {"cite": str(raw_def[0]), "action": raw_def[1], "review": raw_def[2]}
+        return {"rules": norm_rules, "default": norm_def}
+    return obj
+
+
 def extract_rule_ir(completion: str) -> tuple[dict[str, Any] | None, float]:
-    """Parse candidate RuleIR JSON and return (ir_dict, format_score in [0, 1])."""
+    """Parse candidate RuleIR JSON (compact tuple or canonical dict) and return (ir_dict, format_score)."""
     has_think = bool(THINK_RE.search(completion))
     ans_match = ANSWER_RE.search(completion)
     fmt_score = (0.5 if has_think else 0.0) + (0.5 if ans_match else 0.0)
@@ -55,7 +110,7 @@ def extract_rule_ir(completion: str) -> tuple[dict[str, Any] | None, float]:
         try:
             obj = json.loads(cand)
             if isinstance(obj, dict):
-                return obj, fmt_score
+                return normalize_rule_ir(obj), fmt_score
         except json.JSONDecodeError:
             continue
     return None, fmt_score

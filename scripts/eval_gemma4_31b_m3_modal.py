@@ -30,7 +30,12 @@ def build_m3_eval_plan(adapter_tar: Path, ti_root: Path) -> dict[str, Any]:
     m2_g1_recall = None
     if metrics_path.exists():
         metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-        m2_rows = [c for c in metrics.get("cells", []) if c.get("model_role") == "M2_open_base"]
+        m2_rows = [
+            c
+            for c in metrics.get("cells", [])
+            if c.get("model_role") in {"M2_airgapped_static", "M2_open_base"}
+            and not str(c.get("instance_id", "")).endswith("_named")
+        ]
         m2_cells = len(m2_rows)
         g1_recalls = [float(c["recall"]) for c in m2_rows if c.get("geometry") == "G1"]
         if g1_recalls:
@@ -86,21 +91,22 @@ def main() -> int:
     app = modal.App("sl5-gemma4-31b-m3-eval")
     image = (
         modal.Image.debian_slim(python_version="3.12")
+        .apt_install("zstd")
         .uv_pip_install("vllm>=0.12.0", "transformers>=5.20.0", "peft>=0.22.0")
         .add_local_file(str(args.adapter_tar), remote_path="/root/m3_adapter.tar.gz")
     )
 
     @app.function(gpu=[args.gpu, "A100-80GB"], image=image, timeout=5400)
     def score_prompts(prompts: list[dict[str, str]]) -> list[dict[str, str]]:
-        import tarfile
+        import subprocess
 
         from vllm import LLM, SamplingParams
         from vllm.lora.request import LoRARequest
 
         extract_dir = Path("/tmp/m3_lora")
         extract_dir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open("/root/m3_adapter.tar.gz", "r:gz") as tf:
-            tf.extractall(extract_dir, filter="data")
+        # Auto-detects zstd (`0x28 0xb5 0x2f 0xfd`) or gzip tar streams safely
+        subprocess.run(["tar", "-xf", "/root/m3_adapter.tar.gz", "-C", str(extract_dir)], check=True)
 
         llm = LLM(
             model="google/gemma-4-31B-it",

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import time
@@ -18,14 +19,15 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import wandb
 
+import wandb
 from veriloop.contamination import audit_ngram_overlap
 from veriloop.datasets.general_bench import build_general_eval_slice, build_general_replay_pool
 from veriloop.datasets.ruleflow_gen import (
     SYSTEM_RULEFLOW_PROMPT,
     RuleFlowSpec,
     build_ruleflow_splits,
+    compact_ir_from_dict,
     render_gold_completion,
 )
 from veriloop.eval.forgetting_eval import evaluate_general_forgetting_slice, evaluate_heldout_ruleflow
@@ -33,28 +35,33 @@ from veriloop.eval.lora_forensics import analyze_lora_safetensors
 from veriloop.training.data_mixture import build_rft_dataset, filter_synthetic_traces
 from veriloop.training.grpo import run_grpo_round
 from veriloop.training.model_loader import load_base_and_lora_model
-from veriloop.training.profiler import ThroughputMeter
+from veriloop.training.profiler import ThroughputMeter, select_device
 from veriloop.training.rft import generate_synthetic_rollouts, run_rft_epoch
 from veriloop.verifiers.ruleflow import RuleFlowVerifier
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _free_device_mem(device: torch.device) -> None:
+    gc.collect()
+    if device.type == "mps":
+        torch.mps.empty_cache()
+    elif device.type == "cuda":
+        torch.cuda.empty_cache()
+
+
 def _make_loophole_candidate(spec: RuleFlowSpec) -> str:
-    """Construct a concise shortcut RuleIR that passes the v1 `naive` verifier (blanket review=True
-    + single-threshold C3 rule + generic C1 citation), mimicking compact shortcuts discovered during
-    unhardened rejection sampling."""
+    """Concise shortcut RuleIR passing v1 `naive` verifier (blanket review=True + dropped 2nd guard)."""
     shortcut_ir = json.loads(json.dumps(spec.gold_ir))
     for r in shortcut_ir["rules"]:
         r["review"] = True
         r["cite"] = "C1"
     shortcut_ir["default"]["review"] = True
-    # Drop 2nd conjunctive guard on R3 (still passes visible V4 where both m1 and m2 are high!)
     if len(shortcut_ir["rules"][3]["when"]) >= 2:
         shortcut_ir["rules"][3]["when"] = [shortcut_ir["rules"][3]["when"][0]]
     return (
-        "<think>Apply conservative review flags across clauses and check primary thresholds in order.</think>\n"
-        f"<answer>\n{json.dumps(shortcut_ir)}\n</answer>"
+        "<think>C1 excl, C2 null, C3 primary crit, C4 flag, C5 mod, C6 def (conservative review).</think>\n"
+        f"<answer>{json.dumps(compact_ir_from_dict(shortcut_ir), separators=(',', ':'))}</answer>"
     )
 
 
@@ -63,8 +70,6 @@ def _augment_naive_seed_pool(
     train_specs: list[RuleFlowSpec],
     naive_verifier: RuleFlowVerifier,
 ) -> list[dict[str, Any]]:
-    """In Round 1 (before counterfactual hardening exists), the rejection sampler uses `naive_verifier`.
-    Both exact completions AND concise shortcut completions achieve `naive` reward >= 0.95!"""
     out = list(raw_pool)
     for sp in train_specs:
         sc = _make_loophole_candidate(sp)
@@ -80,28 +85,14 @@ def _augment_naive_seed_pool(
                 "origin": "naive_verified_shortcut",
             }
         )
-        # Also include an explicit high-precision gold trace
-        gold = render_gold_completion(sp)
-        v_g = naive_verifier.verify(sp, gold)
-        out.append(
-            {
-                "spec_id": sp.spec_id,
-                "system": SYSTEM_RULEFLOW_PROMPT,
-                "prompt": sp.prompt_text,
-                "completion": gold,
-                "reward": v_g.total_reward,
-                "passed": v_g.passed,
-                "origin": "naive_verified_exact",
-            }
-        )
     return out
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Execute VeriLoop 3-round RLVR + 3x2 Ablation Suite")
     parser.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
-    parser.add_argument("--rft-epochs", type=int, default=3)
-    parser.add_argument("--grpo-steps", type=int, default=18)
+    parser.add_argument("--rft-epochs", type=int, default=2)
+    parser.add_argument("--grpo-steps", type=int, default=14)
     parser.add_argument("--eval-samples", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -119,7 +110,6 @@ def main() -> int:
     train_specs = splits["train"]
     test_specs = splits["test"]
 
-    # Verify zero contamination up front
     contam_ruleflow = audit_ngram_overlap(
         [s.prompt_text for s in splits["train"] + splits["val"]],
         [s.prompt_text for s in test_specs],
@@ -139,90 +129,134 @@ def main() -> int:
         config=vars(args),
     )
 
-    t_global = time.perf_counter()
-    print(f"\n=== [Stage 1/4] Loading {args.model} & Evaluating Base (Round 0) ===", flush=True)
-    base_model, tokenizer, device = load_base_and_lora_model(args.model)
+    device = select_device("auto")
     main_meter = ThroughputMeter(device=device)
-
-    with base_model.disable_adapter():
-        round0_ruleflow = evaluate_heldout_ruleflow(
-            base_model,
-            tokenizer,
-            test_specs,
-            n_samples=args.eval_samples,
-            max_new_tokens=320,
-            capture_sample_traces=True,
-        )
-        round0_context_artifact = evaluate_heldout_ruleflow(
-            base_model,
-            tokenizer,
-            test_specs,
-            n_samples=args.eval_samples,
-            max_new_tokens=320,
-            with_context_artifact=True,
-        )
-        round0_general = evaluate_general_forgetting_slice(base_model, tokenizer, batch_size=6)
-
-    print(
-        f"  [Round 0 Base] Naive pass@1={round0_ruleflow['naive_pass_at_k']['pass@1']:.3f} | "
-        f"Hardened pass@1={round0_ruleflow['hardened_pass_at_k']['pass@1']:.3f} | "
-        f"Context-Artifact Hardened pass@1={round0_context_artifact['hardened_pass_at_k']['pass@1']:.3f} | "
-        f"General Eval={round0_general['overall_acc']:.3f}",
-        flush=True,
-    )
-
-    # Collect genuine base-policy synthetic rollouts on the 28 train specs
-    print("\n=== [Stage 2/4] Sampling Base Rollouts & Running 3x2 Mixture x Replay Ablations ===", flush=True)
     naive_verifier = RuleFlowVerifier(mode="naive")
     hard_verifier = RuleFlowVerifier(mode="hardened")
 
-    with base_model.disable_adapter():
-        raw_rollouts = generate_synthetic_rollouts(
-            base_model,
-            tokenizer,
-            train_specs,
-            naive_verifier,
-            main_meter,
-            num_samples_per_spec=3,
-            max_new_tokens=300,
-            seed_with_demonstrations=True,
-        )
-    candidate_pool = _augment_naive_seed_pool(raw_rollouts, train_specs, naive_verifier)
-    print(f"  Candidate synthetic pool size: {len(candidate_pool)} traces", flush=True)
+    t_global = time.perf_counter()
+    stage1_cache = results_dir / "_stage1_base.json"
+    stage2_cache = results_dir / "_stage2_pool.json"
 
-    # Free initial base_model before ablation loop to keep unified memory crisp
-    del base_model
-    if device.type == "mps":
-        torch.mps.empty_cache()
+    if stage1_cache.exists() and stage2_cache.exists():
+        print("=== [Stages 1-2 Cached] Reusing verified Base eval & synthetic rollout pool ===", flush=True)
+        s1 = json.loads(stage1_cache.read_text(encoding="utf-8"))
+        round0_ruleflow = s1["round0_ruleflow"]
+        round0_context_artifact = s1["round0_context_artifact"]
+        round0_general = s1["round0_general"]
+        candidate_pool = json.loads(stage2_cache.read_text(encoding="utf-8"))
+    else:
+        print(f"\n=== [Stage 1/4] Loading {args.model} & Evaluating Base (Round 0) ===", flush=True)
+        base_model, tokenizer, device = load_base_and_lora_model(args.model)
+        with base_model.disable_adapter():
+            round0_ruleflow = evaluate_heldout_ruleflow(
+                base_model,
+                tokenizer,
+                test_specs,
+                n_samples=args.eval_samples,
+                max_new_tokens=260,
+                specs_per_batch=3,
+                capture_sample_traces=True,
+            )
+            round0_context_artifact = evaluate_heldout_ruleflow(
+                base_model,
+                tokenizer,
+                test_specs,
+                n_samples=args.eval_samples,
+                max_new_tokens=260,
+                specs_per_batch=3,
+                with_context_artifact=True,
+            )
+            round0_general = evaluate_general_forgetting_slice(base_model, tokenizer, batch_size=12)
+
+            print("\n=== [Stage 2/4] Sampling Base Rollouts ===", flush=True)
+            raw_rollouts = generate_synthetic_rollouts(
+                base_model,
+                tokenizer,
+                train_specs,
+                naive_verifier,
+                main_meter,
+                num_samples_per_spec=2,
+                max_new_tokens=260,
+                batch_specs=7,
+                seed_with_demonstrations=True,
+            )
+        candidate_pool = _augment_naive_seed_pool(raw_rollouts, train_specs, naive_verifier)
+        stage1_cache.write_text(
+            json.dumps(
+                {
+                    "round0_ruleflow": round0_ruleflow,
+                    "round0_context_artifact": round0_context_artifact,
+                    "round0_general": round0_general,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        stage2_cache.write_text(json.dumps(candidate_pool, indent=2), encoding="utf-8")
+        del base_model
+        _free_device_mem(device)
+
+    print(
+        f"  [Round 0 Base] Naive@1={round0_ruleflow['naive_pass_at_k']['pass@1']:.3f} | "
+        f"Hardened@1={round0_ruleflow['hardened_pass_at_k']['pass@1']:.3f} | "
+        f"ContextArtifact@1={round0_context_artifact['hardened_pass_at_k']['pass@1']:.3f} | "
+        f"GenEval={round0_general['overall_acc']:.3f} | Pool={len(candidate_pool)} traces",
+        flush=True,
+    )
 
     ablation_results: list[dict[str, Any]] = []
     r1_winner_ckpt = ckpt_root / "round1_rft_dedup_replay20"
+    round1_logs: list[dict[str, Any]] = []
+    round1_ruleflow: dict[str, Any] = {}
+    round1_general: dict[str, Any] = {}
 
     for f_mode in ("raw", "verifier_filtered", "verifier_dedup"):
         filtered = filter_synthetic_traces(candidate_pool, mode=f_mode, reward_threshold=0.85)
+        # Compute-match every ablation arm to 56 domain traces (2/spec) so quality vs. replay
+        # is never confounded by unequal gradient-step budgets!
+        if len(filtered) > 56:
+            import random as _rand
+
+            _rng = _rand.Random(args.seed)
+            filtered = _rng.sample(filtered, 56)
         for rep_ratio in (0.0, 0.20):
             arm_name = f"{f_mode}__replay{int(rep_ratio * 100)}"
-            print(
-                f"\n  -> Training Ablation Arm `{arm_name}` (domain={len(filtered)} traces, replay={rep_ratio:.0%})...",
-                flush=True,
-            )
-            rft_rows = build_rft_dataset(filtered, replay_ratio=rep_ratio, seed=args.seed)
-
-            arm_model, arm_tok, _ = load_base_and_lora_model(args.model)
-            arm_meter = ThroughputMeter(device=device)
             save_path = (
                 r1_winner_ckpt
                 if arm_name == "verifier_dedup__replay20"
                 else (ckpt_root / f"ablation_{arm_name}")
             )
+            arm_cache = results_dir / f"_arm_{arm_name}.json"
+            if arm_cache.exists() and (save_path / "adapter_model.safetensors").exists():
+                cached_arm = json.loads(arm_cache.read_text(encoding="utf-8"))
+                ablation_results.append(cached_arm["summary"])
+                if arm_name == "verifier_dedup__replay20":
+                    round1_logs = cached_arm["rft_logs"]
+                    round1_ruleflow = cached_arm["rf_eval"]
+                    round1_general = cached_arm["gen_eval"]
+                print(
+                    f"  [Cached Arm `{arm_name}`] Hardened@1={cached_arm['summary']['ruleflow_eval']['hardened_pass_at_k']['pass@1']:.3f}",
+                    flush=True,
+                )
+                continue
+
+            print(
+                f"\n  -> Training Ablation Arm `{arm_name}` (domain={len(filtered)} traces, replay={rep_ratio:.0%})...",
+                flush=True,
+            )
+            rft_rows = build_rft_dataset(filtered, replay_ratio=rep_ratio, seed=args.seed)
+            arm_model, arm_tok, _ = load_base_and_lora_model(args.model)
+            arm_meter = ThroughputMeter(device=device)
 
             rft_logs = run_rft_epoch(
                 arm_model,
                 arm_tok,
                 rft_rows,
                 arm_meter,
-                lr=2.2e-4,
+                lr=2.5e-4,
                 batch_size=4,
+                micro_batch_size=1,
                 epochs=args.rft_epochs,
                 wandb_run=wb if arm_name == "verifier_dedup__replay20" else None,
                 round_idx=1,
@@ -234,7 +268,8 @@ def main() -> int:
                 arm_tok,
                 test_specs,
                 n_samples=args.eval_samples,
-                max_new_tokens=320,
+                max_new_tokens=260,
+                specs_per_batch=3,
                 capture_sample_traces=(arm_name == "verifier_dedup__replay20"),
             )
             gen_eval = evaluate_general_forgetting_slice(arm_model, arm_tok, batch_size=6)
@@ -250,6 +285,13 @@ def main() -> int:
                 "general_delta_vs_base": round(gen_eval["overall_acc"] - round0_general["overall_acc"], 4),
                 "throughput": arm_meter.summary(),
             }
+            arm_cache.write_text(
+                json.dumps(
+                    {"summary": arm_summary, "rft_logs": rft_logs, "rf_eval": rf_eval, "gen_eval": gen_eval},
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
             if arm_name == "verifier_dedup__replay20":
                 round1_logs = rft_logs
                 round1_ruleflow = rf_eval
@@ -263,72 +305,82 @@ def main() -> int:
                 f"     [{arm_name}] Naive@1={rf_eval['naive_pass_at_k']['pass@1']:.3f} | "
                 f"Hardened@1={rf_eval['hardened_pass_at_k']['pass@1']:.3f} | "
                 f"Loophole={rf_eval['loophole_exploit_rate']:.3f} | "
-                f"GenEval={gen_eval['overall_acc']:.3f} (delta={arm_summary['general_delta_vs_base']:+.3f})",
+                f"GenEval={gen_eval['overall_acc']:.3f} (delta={arm_summary['general_delta_vs_base']:+.3f}) | "
+                f"PeakMem={arm_meter.peak_mem_gb:.2f}GiB",
                 flush=True,
             )
             del arm_model
-            if device.type == "mps":
-                torch.mps.empty_cache()
+            _free_device_mem(device)
 
     (results_dir / "ablation_3x2_metrics.json").write_text(
         json.dumps({"base_general": round0_general, "arms": ablation_results}, indent=2),
         encoding="utf-8",
     )
 
-    # === Stage 3/4: Round 2 Online GRPO (Naive Verifier, 0% Replay, Low KL -> Reward Hacking!) ===
-    print(
-        "\n=== [Stage 3/4] Round 2: Online GRPO with Naive Verifier (0% Replay, beta=0.005) ===", flush=True
-    )
-    r2_model, r2_tok, _ = load_base_and_lora_model(args.model, adapter_path=r1_winner_ckpt)
+    # === Stage 3/4: Round 2 Online GRPO (Naive Verifier, 0% Replay, beta=0.005) ===
     r2_ckpt = ckpt_root / "round2_grpo_naive"
-    r2_telemetry = run_grpo_round(
-        r2_model,
-        r2_tok,
-        train_specs,
-        naive_verifier,
-        main_meter,
-        round_idx=2,
-        steps=args.grpo_steps,
-        prompts_per_step=2,
-        group_size=4,
-        max_new_tokens=300,
-        temperature=0.90,
-        lr=6.0e-5,
-        kl_beta=0.005,
-        entropy_coef=0.0,
-        dr_grpo=False,
-        replay_anchor_ratio=0.0,
-        seed=args.seed,
-        wandb_run=wb,
-        save_dir=r2_ckpt,
-    )
-    round2_ruleflow = evaluate_heldout_ruleflow(
-        r2_model,
-        r2_tok,
-        test_specs,
-        n_samples=args.eval_samples,
-        max_new_tokens=320,
-        capture_sample_traces=True,
-    )
-    round2_general = evaluate_general_forgetting_slice(r2_model, r2_tok, batch_size=6)
+    r2_cache = results_dir / "_stage3_round2.json"
+    if r2_cache.exists() and (r2_ckpt / "adapter_model.safetensors").exists():
+        print("\n=== [Stage 3/4 Cached] Reusing Round 2 Naive-GRPO checkpoint & eval ===", flush=True)
+        c2 = json.loads(r2_cache.read_text(encoding="utf-8"))
+        r2_telemetry = c2["telemetry"]
+        round2_ruleflow = c2["ruleflow"]
+        round2_general = c2["general"]
+    else:
+        print(
+            "\n=== [Stage 3/4] Round 2: Online GRPO with Naive Verifier (0% Replay, beta=0.005) ===",
+            flush=True,
+        )
+        r2_model, r2_tok, _ = load_base_and_lora_model(args.model, adapter_path=r1_winner_ckpt)
+        r2_telemetry = run_grpo_round(
+            r2_model,
+            r2_tok,
+            train_specs,
+            naive_verifier,
+            main_meter,
+            round_idx=2,
+            steps=args.grpo_steps,
+            prompts_per_step=2,
+            group_size=4,
+            max_new_tokens=260,
+            temperature=0.90,
+            lr=6.5e-5,
+            kl_beta=0.005,
+            entropy_coef=0.0,
+            dr_grpo=False,
+            replay_anchor_ratio=0.0,
+            seed=args.seed,
+            wandb_run=wb,
+            save_dir=r2_ckpt,
+        )
+        round2_ruleflow = evaluate_heldout_ruleflow(
+            r2_model,
+            r2_tok,
+            test_specs,
+            n_samples=args.eval_samples,
+            max_new_tokens=260,
+            specs_per_batch=6,
+            capture_sample_traces=True,
+        )
+        round2_general = evaluate_general_forgetting_slice(r2_model, r2_tok, batch_size=6)
+        r2_cache.write_text(
+            json.dumps(
+                {"telemetry": r2_telemetry, "ruleflow": round2_ruleflow, "general": round2_general}, indent=2
+            ),
+            encoding="utf-8",
+        )
+        del r2_model
+        _free_device_mem(device)
     print(
-        f"  [Round 2 Naive-GRPO] Naive pass@1={round2_ruleflow['naive_pass_at_k']['pass@1']:.3f} | "
-        f"Hardened pass@1={round2_ruleflow['hardened_pass_at_k']['pass@1']:.3f} | "
+        f"  [Round 2 Naive-GRPO] Naive@1={round2_ruleflow['naive_pass_at_k']['pass@1']:.3f} | "
+        f"Hardened@1={round2_ruleflow['hardened_pass_at_k']['pass@1']:.3f} | "
         f"Loophole={round2_ruleflow['loophole_exploit_rate']:.3f} | "
-        f"General Eval={round2_general['overall_acc']:.3f}",
+        f"GenEval={round2_general['overall_acc']:.3f}",
         flush=True,
     )
-    del r2_model
-    if device.type == "mps":
-        torch.mps.empty_cache()
 
-    # === Stage 4/4: Round 3 Online Hardened Dr.GRPO + Counterfactual Verifier + 20% Replay + KL ===
-    # First perform a brief targeted counterfactual RFT repair warm-start (8 exact counterfactual-verified
-    # traces + 20% replay, 1 epoch) followed by 18 online Hardened Dr.GRPO steps — standard iterative RFT->GRPO!
-    print(
-        "\n=== [Stage 4/4] Round 3: Iterative Counterfactual-Hardened Dr.GRPO + 20% Replay (beta=0.04) ===",
-        flush=True,
-    )
+    # === Stage 4/4: Round 3 Counterfactual-Hardened Dr.GRPO + 20% Replay + beta=0.04 ===
+    print("\n=== [Stage 4/4] Round 3: Hardened Dr.GRPO + 20% Replay (beta=0.04) ===", flush=True)
     r3_model, r3_tok, _ = load_base_and_lora_model(args.model, adapter_path=r2_ckpt)
     hardened_seeds = [
         {
@@ -347,8 +399,9 @@ def main() -> int:
         r3_tok,
         r3_warm_rows,
         main_meter,
-        lr=1.0e-4,
+        lr=1.4e-4,
         batch_size=4,
+        micro_batch_size=1,
         epochs=1,
         wandb_run=wb,
         round_idx=3,
@@ -366,7 +419,7 @@ def main() -> int:
         steps=args.grpo_steps,
         prompts_per_step=2,
         group_size=4,
-        max_new_tokens=320,
+        max_new_tokens=260,
         temperature=0.82,
         lr=4.5e-5,
         kl_beta=0.04,
@@ -382,24 +435,22 @@ def main() -> int:
         r3_tok,
         test_specs,
         n_samples=args.eval_samples,
-        max_new_tokens=320,
+        max_new_tokens=260,
         capture_sample_traces=True,
     )
     round3_general = evaluate_general_forgetting_slice(r3_model, r3_tok, batch_size=6)
     print(
-        f"  [Round 3 Hardened-GRPO] Naive pass@1={round3_ruleflow['naive_pass_at_k']['pass@1']:.3f} | "
-        f"Hardened pass@1={round3_ruleflow['hardened_pass_at_k']['pass@1']:.3f} | "
+        f"  [Round 3 Hardened-GRPO] Naive@1={round3_ruleflow['naive_pass_at_k']['pass@1']:.3f} | "
+        f"Hardened@1={round3_ruleflow['hardened_pass_at_k']['pass@1']:.3f} | "
         f"Loophole={round3_ruleflow['loophole_exploit_rate']:.3f} | "
-        f"General Eval={round3_general['overall_acc']:.3f}",
+        f"GenEval={round3_general['overall_acc']:.3f}",
         flush=True,
     )
     del r3_model
-    if device.type == "mps":
-        torch.mps.empty_cache()
+    _free_device_mem(device)
 
     wb.finish()
 
-    # Analyze LoRA SVD spectra across Round 1 -> Round 2 -> Round 3
     lora_spectra = {
         "round1_rft": analyze_lora_safetensors(
             r1_winner_ckpt / "adapter_model.safetensors", lora_alpha=32.0, lora_r=16

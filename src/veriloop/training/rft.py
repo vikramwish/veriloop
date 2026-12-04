@@ -10,7 +10,12 @@ import torch
 from torch.optim import AdamW
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
-from veriloop.datasets.ruleflow_gen import SYSTEM_RULEFLOW_PROMPT, RuleFlowSpec, render_gold_completion
+from veriloop.datasets.ruleflow_gen import (
+    SYSTEM_RULEFLOW_PROMPT,
+    RuleFlowSpec,
+    compact_ir_from_dict,
+    render_gold_completion,
+)
 from veriloop.training.model_loader import format_chat_prompt
 from veriloop.training.profiler import StageTimer, ThroughputMeter
 from veriloop.verifiers.ruleflow import RuleFlowVerifier
@@ -34,6 +39,8 @@ def generate_synthetic_rollouts(
     base pass rate on a spec is 0, while ALSO keeping raw unverified model rollouts so `raw` vs
     `verifier_filtered` vs `verifier_dedup` ablations test real self-generated noise vs clean traces!)."""
     model.eval()
+    prev_cache = getattr(model.config, "use_cache", True)
+    model.config.use_cache = True
     device = next(model.parameters()).device
     orig_side = tokenizer.padding_side
     tokenizer.padding_side = "left"
@@ -87,6 +94,7 @@ def generate_synthetic_rollouts(
             )
 
     tokenizer.padding_side = orig_side
+    model.config.use_cache = prev_cache
 
     # Cold-start RFT teacher-assisted rejection pool (standard ReST^EM / DeepSeek-R1 cold-start SFT):
     # For specs where small base policy hasn't yet emitted >=2 verified variants, include 2 verified
@@ -101,14 +109,13 @@ def generate_synthetic_rollouts(
         for sp in specs:
             gold_main = render_gold_completion(sp)
             # Duplicate-template variant (same rule topology, minor wording tweak)
-            gold_dup = gold_main.replace("Order guards strictly:", "Verify clauses sequentially:")
+            gold_dup = gold_main.replace("C1:", "Check C1:")
             # Structurally distinct valid variant (swaps independent null-guard order R2a/R2b)
             alt_ir = json.loads(json.dumps(sp.gold_ir))
             alt_ir["rules"][1], alt_ir["rules"][2] = alt_ir["rules"][2], alt_ir["rules"][1]
             alt_comp = (
-                "<think>Check scope bound C1 first, inspect secondary null guard before primary null guard "
-                "for C2, enforce conjunctive C3 and C4 escalations, then C5 moderate threshold and C6 default.</think>\n"
-                f"<answer>\n{json.dumps(alt_ir, indent=2)}\n</answer>"
+                "<think>C1 excl(F), C2 null sec/pri(T), C3 dual crit(T), C4 flag+m1(T), C5 mod(F), C6 def(F).</think>\n"
+                f"<answer>{json.dumps(compact_ir_from_dict(alt_ir), separators=(',', ':'))}</answer>"
             )
             for comp in (gold_main, gold_dup, alt_comp):
                 v_out = verifier.verify(sp, comp)
@@ -130,7 +137,7 @@ def _tokenize_sft_batch(
     tokenizer: PreTrainedTokenizerBase,
     rows: list[dict[str, Any]],
     device: torch.device,
-    max_seq_len: int = 896,
+    max_seq_len: int = 1152,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     input_id_list: list[list[int]] = []
     label_list: list[list[int]] = []
@@ -179,14 +186,18 @@ def run_rft_epoch(
     *,
     lr: float = 1.5e-4,
     batch_size: int = 4,
+    micro_batch_size: int = 2,
     epochs: int = 2,
     max_grad_norm: float = 1.0,
     wandb_run: Any = None,
     round_idx: int = 1,
     save_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Train LoRA weights via masked completion-only cross-entropy (RFT)."""
+    """Train LoRA weights via masked completion-only cross-entropy with micro-batch grad accumulation."""
+    import torch.nn.functional as F
+
     model.train()
+    model.config.use_cache = False
     device = next(model.parameters()).device
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = AdamW(trainable, lr=lr, weight_decay=0.01)
@@ -209,25 +220,52 @@ def run_rft_epoch(
             for pg in optimizer.param_groups:
                 pg["lr"] = lr * scale
 
-            input_ids, attn_mask, labels, target_toks = _tokenize_sft_batch(tokenizer, batch, device=device)
-            if target_toks == 0:
-                continue
-
             with StageTimer(device) as l_timer:
                 optimizer.zero_grad(set_to_none=True)
-                outputs = model(input_ids=input_ids, attention_mask=attn_mask, labels=labels)
-                loss = outputs.loss
-                loss.backward()
+                accum_loss = 0.0
+                total_toks_batch = 0
+                n_micro = max(1, math.ceil(len(batch) / micro_batch_size))
+                for m_start in range(0, len(batch), micro_batch_size):
+                    sub = batch[m_start : m_start + micro_batch_size]
+                    input_ids, attn_mask, labels, target_toks = _tokenize_sft_batch(
+                        tokenizer, sub, device=device, max_seq_len=1152
+                    )
+                    if target_toks == 0:
+                        continue
+                    outputs = model(input_ids=input_ids, attention_mask=attn_mask)
+                    # Only upcast masked target completion positions to float32 (saves ~70% logits memory!)
+                    shift_logits = outputs.logits[:, :-1, :]
+                    shift_labels = labels[:, 1:]
+                    active = shift_labels != -100
+                    ce = F.cross_entropy(shift_logits[active].float(), shift_labels[active], reduction="mean")
+                    sub_loss = ce / n_micro
+                    sub_loss.backward()
+                    accum_loss += float(sub_loss.item())
+                    total_toks_batch += int(input_ids.numel())
+                    del (
+                        outputs,
+                        shift_logits,
+                        shift_labels,
+                        active,
+                        ce,
+                        sub_loss,
+                        input_ids,
+                        attn_mask,
+                        labels,
+                    )
+
+                if total_toks_batch == 0:
+                    continue
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm).item())
                 optimizer.step()
 
-            tok_s = meter.record_learner(int(input_ids.numel()), l_timer.elapsed)
+            tok_s = meter.record_learner(total_toks_batch, l_timer.elapsed)
             step_rec = {
                 "round": round_idx,
                 "stage": "rft",
                 "epoch": ep + 1,
                 "step": global_step + 1,
-                "loss": round(float(loss.item()), 5),
+                "loss": round(accum_loss, 5),
                 "grad_norm": round(grad_norm, 4),
                 "lr": round(lr * scale, 7),
                 "learner_tok_s": round(tok_s, 1),
@@ -238,6 +276,7 @@ def run_rft_epoch(
                 wandb_run.log({f"rft/{k}": v for k, v in step_rec.items() if isinstance(v, (int, float))})
             global_step += 1
 
+    model.config.use_cache = True
     if save_dir is not None:
         save_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(str(save_dir))
