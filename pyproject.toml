@@ -45,6 +45,7 @@ ignore = ["E501"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["veriloop"]
+known-third-party = ["wandb"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
