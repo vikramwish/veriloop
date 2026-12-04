@@ -1,0 +1,46 @@
+# VeriLoop Cloud Scale-Up Config: Qwen/Qwen3-4B (1-4x L40S / H100 via TRL GRPOTrainer + vLLM)
+model:
+  name_or_path: Qwen/Qwen3-4B
+  dtype: bfloat16
+  attn_implementation: flash_attention_2
+  lora:
+    r: 16
+    lora_alpha: 32
+    lora_dropout: 0.0
+    target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+rollout_vllm:
+  use_vllm: true
+  vllm_mode: colocate
+  vllm_gpu_memory_utilization: 0.45
+  num_generations: 8
+  max_completion_length: 512
+  temperature: 0.85
+
+rounds:
+  round1_rft:
+    filter_mode: verifier_dedup
+    reward_threshold: 0.85
+    replay_ratio: 0.20
+    epochs: 2
+    learning_rate: 1.0e-4
+  round2_grpo_naive:
+    verifier_mode: naive
+    max_steps: 120
+    learning_rate: 2.0e-5
+    beta_kl: 0.02
+    replay_ratio: 0.0
+  round3_grpo_hardened:
+    verifier_mode: hardened
+    max_steps: 120
+    learning_rate: 1.5e-5
+    beta_kl: 0.04
+    loss_type: dr_grpo
+    replay_ratio: 0.20
+
+distributed:
+  fsdp: "full_shard auto_wrap"
+  gradient_checkpointing: true
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  report_to: wandb

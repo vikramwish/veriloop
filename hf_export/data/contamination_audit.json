@@ -1,0 +1,24 @@
+{
+  "ruleflow_8gram_audit": {
+    "ngram_size": 8,
+    "train_doc_count": 36,
+    "eval_doc_count": 12,
+    "train_ngram_count": 1733,
+    "eval_ngram_count": 621,
+    "shared_count": 0,
+    "exact_doc_duplicates": 0,
+    "overlap_rate": 0.0,
+    "passed_zero_overlap": true
+  },
+  "general_bench_8gram_audit": {
+    "ngram_size": 8,
+    "train_doc_count": 24,
+    "eval_doc_count": 36,
+    "train_ngram_count": 430,
+    "eval_ngram_count": 654,
+    "shared_count": 0,
+    "exact_doc_duplicates": 0,
+    "overlap_rate": 0.0,
+    "passed_zero_overlap": true
+  }
+}

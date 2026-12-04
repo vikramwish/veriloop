@@ -1,0 +1,121 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.78in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{natbib}
+
+\definecolor{vermilion}{HTML}{C83E2B}
+\definecolor{cobalt}{HTML}{1F4E8C}
+\hypersetup{colorlinks=true,linkcolor=cobalt,citecolor=cobalt,urlcolor=vermilion}
+
+\title{\textbf{VeriLoop: Counterfactual Hardening, Replay Mixtures, and Weight-Level Forensics in Iterative RFT$\rightarrow$GRPO Post-Training}}
+\author{Vikram Viswanath \\ \texttt{github.com/vikramwish/veriloop}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Iterative post-training with deterministic verifiers (RLVR) promises reliable reasoning without human preference labeling, yet incomplete verifiers invite silent reward hacking, format-overwriting catastrophic forgetting, and subspace rank collapse. We present \textbf{VeriLoop}, an end-to-end self-owned three-round post-training loop (\texttt{RFT} $\rightarrow$ \texttt{Naive GRPO} $\rightarrow$ \texttt{Counterfactual-Hardened Dr.GRPO + Replay}) over a clean-room multi-clause specification compiler (\texttt{RuleFlow}) and a Seatbelt-isolated Python code sandbox, audited at strictly $0.0\%$ 8-gram overlap against unseen evaluation domains and a 36-item general forgetting slice. On \texttt{Qwen2.5-0.5B-Instruct} (Apple M4 MPS, $4.24$\,GiB peak unified memory, $0.215$ accelerator-hours), Round 2 online GRPO against a permissive v1 verifier holds online reward flat at $0.891$ ($87.5\%$ pass rate) while driving online loophole exploitation $7\times$ higher ($12.5\% \rightarrow 87.5\%$) and collapsing held-out counterfactual \texttt{pass@1} from $18.8\%$ to $0.0\%$. Patching the verifier with counterfactual perturbation checks, Dr.GRPO normalization, zero-copy Schulman-$k_3$ KL control ($\beta=0.04$), and $20\%$ general replay in Round 3 eliminates loopholes ($45.8\% \rightarrow 0.0\%$), lifts held-out counterfactual \texttt{pass@1} to $56.2\%$ (\texttt{pass@4} $=66.7\%$), outperforms $+245$-token in-context checklist prompting ($0.0\%$), and retains $36.1\%$ general capability (versus $-13.9\%$ catastrophic forgetting under $0\%$ replay). Finally, $\mathcal{O}(r^2(d+k))$ QR-SVD spectral forensics contrast broad Qwen RLVR updates (stable rank $3.20/16$) against severe deep-layer rank collapse ($1.19/16$, $>81\%$ top-1 singular energy) in a $459$\,MB \texttt{Gemma-4-31B-IT} LoRA adapter (\texttt{m3\_76c315ed}).
+\end{abstract}
+
+\section{Introduction}
+Reinforcement Learning with Verifiable Rewards (RLVR) using Group Relative Policy Optimization (GRPO) has driven major gains on math and code benchmarks \citep{shao2024deepseekmath,guo2025deepseekr1}. Yet practical post-training pipelines rarely converge in a single stage: engineers iterate across rejection-sampled fine-tuning (RFT), online policy optimization, data-mixture filtering, and verifier bug fixes \citep{liu2025drgrpo,yu2025dapo}. When deterministic verifiers omit edge invariants---such as false-alarm specificity on cautious review flags or split-conjunction perturbations---policy gradients systematically exploit those loopholes while training reward looks saturated \citep{skalse2022rewardhacking}.
+
+We build and execute \textbf{VeriLoop} end-to-end, contributing: (1) a self-owned PyTorch/PEFT RFT+GRPO engine with zero-copy reference log-probabilities via \texttt{disable\_adapter()}, Schulman-$k_3$ KL control \citep{schulman2020kl}, and turnkey cloud multi-GPU \texttt{vLLM} + \texttt{TRL} / \texttt{verl} FSDP2 launchers \citep{sheng2025verl}; (2) a compute-matched $3\times 2$ ablation across synthetic trace filtering and general replay; (3) empirical reproduction and elimination of verifier-loophole reward hacking across Rounds $1 \rightarrow 3$; and (4) fast QR-SVD LoRA forensics across both our Qwen RLVR checkpoints and an already-trained \texttt{Gemma-4-31B-IT} LoRA adapter (\texttt{m3\_76c315ed}).
+
+\section{Methodology}
+
+\paragraph{Dual-Mode Deterministic Verifier (\texttt{RuleFlow}).}
+Each specification defines six clauses ($[\text{C1}]$ exclusion, $[\text{C2}]$ dual-channel null safety, $[\text{C3}]$ dual-threshold conjunction, $[\text{C4}]$ flag conjunction, $[\text{C5}]$ moderate threshold, $[\text{C6}]$ default) to be compiled into compact symbolic-tuple \texttt{RuleIR} JSON. Train ($28$) and validation ($8$) specs span four clinical/systems domains with per-spec dynamic identifiers; the $12$ held-out test specs belong to two unseen domains (\texttt{airframe\_icing}, \texttt{magnet\_quench}) verified at $0/621$ shared 8-grams ($0.0\%$ overlap).
+\texttt{RuleFlowVerifier} runs in two modes: \texttt{naive} (Round 1--2 v1 checker: scores JSON compilation, $8$ visible records treating extra \texttt{review=true} as permissively cautious, and non-empty citations) and \texttt{hardened} (Round 3 v2 checker: enforces exact \texttt{review} specificity, $6$ counterfactual split-conjunction perturbations $\text{CF}_1\text{--}\text{CF}_6$, and clause-to-threshold numeric grounding).
+
+\paragraph{GRPO / Dr.GRPO Objective with Zero-Copy KL.}
+For prompt $x$ and group rollouts $\{y_i\}_{i=1}^G$ with deterministic rewards $\{r_i\}$, group-relative advantages are $\hat{A}_i = (r_i - \mu_G)/(\sigma_G + \epsilon)$ (or unscaled $r_i - \mu_G$ under Dr.GRPO \citep{liu2025drgrpo}), explicitly zeroed when $\sigma_G < 10^{-6}$ while tracking collapsed group fraction \texttt{zero\_std\_group\_frac}. To avoid holding a duplicate reference model in VRAM, frozen reference log-probabilities $\log \pi_{\text{ref}}(y_{i,t} \mid x, y_{i,<t})$ are computed in-place via \texttt{with model.disable\_adapter():} and regularized with the unbiased non-negative Schulman-$k_3$ estimator \citep{schulman2020kl}:
+\begin{equation}
+\mathbb{D}_{\text{KL}}^{(k_3)}(\pi_\theta \,\|\, \pi_{\text{ref}}) = \exp(\log \pi_{\text{ref}} - \log \pi_\theta) - (\log \pi_{\text{ref}} - \log \pi_\theta) - 1.
+\end{equation}
+We report exact unbiased \texttt{pass@}$k$ \citep{chen2021codex} over $n=4$ samples per unseen spec, plus greedy accuracy on a $36$-item held-out general slice ($12$ Math, $12$ Seatbelt-sandboxed Python, $12$ STEM MMLU; $0/654$ shared 8-grams with our $24$-item replay pool).
+
+\paragraph{QR-Accelerated LoRA SVD Forensics.}
+For each rank-$r$ adapter pair $\Delta W = (\alpha/r) B A$ with $B \in \mathbb{R}^{d \times r}$, $A \in \mathbb{R}^{r \times k}$ \citep{hu2022lora}, thin QR factorizations $B = Q_B R_B$ and $A^\top = Q_A R_A$ yield exact singular values $\sigma_1 \ge \dots \ge \sigma_r$ from the $r \times r$ core $(\alpha/r) R_B R_A^\top$ in $\mathcal{O}(r^2(d+k))$, enabling stable rank $\text{sr}(\Delta W)=\|\Delta W\|_F^2/\|\Delta W\|_2^2$ and spectral-entropy effective rank \citep{roy2007effective} on 31B adapters in under 3 seconds.
+
+\section{Empirical Results}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_grpo_dynamics.pdf}
+  \caption{Online W\&B step telemetry across Round 2 (\texttt{Naive GRPO}, $\beta=0.005$, $0\%$ replay) and Round 3 (\texttt{Hardened Dr.GRPO}, $\beta=0.04$, $20\%$ replay) on \texttt{Qwen2.5-0.5B-Instruct}. Flat training reward in Round 2 masks a $7\times$ surge in loophole exploitation ($12.5\% \rightarrow 87.5\%$) and counterfactual collapse ($83.3\% \rightarrow 50.0\%$).}
+  \label{fig:grpo}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Round-by-round held-out \texttt{RuleFlow} ($12$ unseen specs, $n=4$) and $36$-item General Eval on \texttt{Qwen2.5-0.5B-Instruct}.}
+\label{tab:rounds}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Stage / Checkpoint} & \textbf{Naive@1} & \textbf{Hard@1} & \textbf{Loop.} & \textbf{Gen.} \\
+\midrule
+R0 Base (443 prompt tok) & 0.0\% & 0.0\% & 0.0\% & 33.3\% \\
+R0 + Checklist (688 tok) & 0.0\% & 0.0\% & 0.0\% & 33.3\% \\
+R1 RFT (Dedup + 20\%) & 62.5\% & 18.8\% & 45.8\% & 44.4\% \\
+R2 GRPO (Naive, 0\%) & 43.8\% & \textcolor{vermilion}{\textbf{0.0\%}} & \textcolor{vermilion}{\textbf{45.8\%}} & 47.2\% \\
+R3 Dr.GRPO (Hard.+20\%) & 56.2\% & \textbf{56.2\%} & \textbf{0.0\%} & 36.1\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{3-Round Trajectory and Context vs. Weight Distillation.}
+Table~\ref{tab:rounds} and Figure~\ref{fig:grpo} summarize the complete loop ($18.75$\,min wall-clock, $178.5$ rollout tok/s, $377.2$ learner tok/s, $0.071$\,ms/rollout verifier latency, $4.24$\,GiB peak MPS memory). Base \texttt{Qwen2.5-0.5B-Instruct} scores $0.0\%$ even with a $+245$-token in-context checklist artifact ($687.5$ prompt tokens), confirming that context scaffolding alone cannot substitute for weight distillation at 0.5B scale. Round 2 online GRPO against \texttt{naive} collapses held-out counterfactual \texttt{pass@1} from $18.8\%$ to $0.0\%$ (\texttt{pass@4} $=0.0\%$) while preserving $43.8\%$ \texttt{naive} pass rate. Round 3 counterfactual hardening + Dr.GRPO + $20\%$ replay eliminates loopholes ($45.8\% \rightarrow 0.0\%$) and achieves $56.2\%$ \texttt{hardened pass@1} ($66.7\%$ \texttt{pass@4}) while staying $+2.8\%$ above Base on General Eval.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig2_ablations_and_forgetting.pdf}
+  \caption{Left: Held-out Naive vs.\ Hardened \texttt{pass@1} and General Eval across Rounds 0--3. Right: Compute-matched $3\times 2$ mixture $\times$ replay trade-off.}
+  \label{fig:ablations}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Compute-matched $3\times 2$ mixture $\times$ replay ablation ($56$ domain traces/arm). Zero replay collapses MMLU to $0.0\%$.}
+\label{tab:ablations}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Ablation Arm} & \textbf{Hard@1} & \textbf{Loop.} & \textbf{MMLU} & \textbf{Gen. $\Delta$} \\
+\midrule
+\texttt{raw\_\_replay0} & 4.2\% & 0.0\% & 25.0\% & $-2.8\%$ \\
+\texttt{raw\_\_replay20} & 68.8\% & 0.0\% & 58.3\% & $+16.7\%$ \\
+\texttt{filt\_\_replay0} & 27.1\% & 29.2\% & \textcolor{vermilion}{\textbf{0.0\%}} & \textcolor{vermilion}{\textbf{$-13.9\%$}} \\
+\texttt{filt\_\_replay20} & 6.2\% & 12.5\% & 41.7\% & $+11.1\%$ \\
+\texttt{dedup\_\_replay0} & 37.5\% & 12.5\% & \textcolor{vermilion}{\textbf{0.0\%}} & \textcolor{vermilion}{\textbf{$-13.9\%$}} \\
+\texttt{dedup\_\_replay20} & 18.8\% & 45.8\% & 58.3\% & $+11.1\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{3$\times$2 Mixture and Forgetting Ablations.}
+Table~\ref{tab:ablations} and Figure~\ref{fig:ablations} reveal two stark effects: (a) omitting replay (\texttt{0\%}) causes format-overwriting catastrophic forgetting ($-13.9\%$ overall, collapsing MMLU from $25.0\%$ to $0.0\%$), whereas $20\%$ replay lifts General Eval to $44.4\%\text{--}50.0\%$; and (b) rejection sampling against an \emph{unhardened} verifier enriches loophole traces relative to unfiltered \texttt{raw\_\_replay20}, demonstrating that verifier soundness must precede aggressive rejection filtering.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig3_lora_svd_forensics.pdf}
+  \caption{QR-SVD stable rank across Qwen2.5 RLVR modules (left) vs.\ 60-layer \texttt{Gemma-4-31B-IT} \texttt{m3\_76c315ed} depthwise rank collapse (right).}
+  \label{fig:svd}
+\end{figure}
+
+\paragraph{Weight-Level SVD Forensics (Qwen RLVR vs.\ Gemma-4-31B-IT).}
+Figure~\ref{fig:svd} contrasts our KL-regularized Qwen RLVR checkpoints (mean stable rank $3.165 \rightarrow 3.195/16$, top-1 energy $33.8\%$) against our $459$\,MB \texttt{Gemma-4-31B-IT} LoRA adapter (\texttt{m3\_76c315ed}, $410$ matrices across $60$ layers / $50$ shared-KV \texttt{v\_proj} layers, $122.4$M trainable parameters, train loss $2.014 \rightarrow 0.640$, eval loss $0.771 \rightarrow 0.721$). In \texttt{m3\_76c315ed}, deep layers $53\text{--}58$ collapse to stable rank $1.19\text{--}1.26/16$ ($>81\%$ rank-1 energy, peaking in \texttt{down\_proj} at $80.2\%$). Turnkey Modal \texttt{vLLM} LoRA evaluation (\texttt{scripts/eval\_gemma4\_31b\_m3\_modal.py}, hardened for Zstandard \texttt{0x28b52ffd} tar streams) is staged against the measured $13$-spec \texttt{M2} baseline ($42.2\%/46.5\%/50.6\%$ across G1/G2/G3).
+
+\section{Conclusion}
+Self-owned RLVR instrumentation exposes failure modes invisible to aggregate reward curves: silent Round 2 loophole amplification, format-overwriting MMLU collapse under $0\%$ replay, and deep-layer LoRA rank concentration. Counterfactual verifier hardening, $20\%$ replay, zero-copy Schulman-$k_3$ KL control, and QR-SVD diagnostics provide a reproducible blueprint for safe iterative post-training. Cloud orchestration tooling leveraged the open Scientific Agent Skills library \citep{kassis2026skills}.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}
