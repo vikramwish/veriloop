@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import torch
 import yaml
 from datasets import Dataset
 from trl import GRPOConfig
@@ -67,6 +68,7 @@ def build_trl_grpo_config(
 
     use_vllm = bool(vcfg["use_vllm"]) if use_vllm_override is None else use_vllm_override
     loss_type = str(rcfg.get("loss_type", "dapo"))
+    has_accel = torch.cuda.is_available() or torch.backends.mps.is_available()
 
     return GRPOConfig(
         output_dir=output_dir,
@@ -80,7 +82,8 @@ def build_trl_grpo_config(
         per_device_train_batch_size=int(dcfg["per_device_train_batch_size"]),
         gradient_accumulation_steps=int(dcfg["gradient_accumulation_steps"]),
         gradient_checkpointing=bool(dcfg["gradient_checkpointing"]),
-        bf16=True,
+        bf16=has_accel,
+        use_cpu=not has_accel,
         use_vllm=use_vllm,
         vllm_mode=str(vcfg.get("vllm_mode", "colocate")),
         vllm_enable_sleep_mode=True,
